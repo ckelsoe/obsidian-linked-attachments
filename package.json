@@ -68,7 +68,8 @@
 		"minimatch@10": "^11.0.8",
 		"type-coverage-core": {
 			"minimatch": "^11.0.8"
-		}
+		},
+		"cross-spawn": "^7.1.0"
 	},
 	"dependencies": {
 		"@types/node": "^24.0.7"
