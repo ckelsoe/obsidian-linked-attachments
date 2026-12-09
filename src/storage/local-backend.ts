@@ -1,7 +1,7 @@
 import { promises as fs, type Dirent, type Stats } from 'fs';
 import * as nodePath from 'path';
 import * as os from 'os';
-import { platform, env } from 'node:process';
+import { platform, env, getuid, pid, kill } from 'node:process';
 import {
 	BackendError,
 	Capabilities,
@@ -73,7 +73,13 @@ export class LocalBackend implements StorageBackend {
 
 	// `root` is an already-resolved absolute path (env-var expansion happens in the
 	// factory, not here, so this class stays a pure filesystem mapper).
-	constructor(private readonly root: string) {}
+	// With createRoot false, put() never creates the root itself: a write into a
+	// root that was deleted fails instead of recreating it with default permissions
+	// (the private temp dir relies on this).
+	constructor(
+		private readonly root: string,
+		private readonly createRoot = true,
+	) {}
 
 	async put(
 		key: string,
@@ -92,7 +98,7 @@ export class LocalBackend implements StorageBackend {
 			);
 		}
 		const filePath = this.keyToPath(key);
-		await fs.mkdir(nodePath.dirname(filePath), { recursive: true });
+		await this.makeParentDirs(filePath);
 		await this.writeAtomic(filePath, bytes);
 		const stat = await fs.stat(filePath);
 		// No serverChecksum: return no checksum, exactly as the interface says an
@@ -248,6 +254,27 @@ export class LocalBackend implements StorageBackend {
 	// returns could lose the offloaded copy while the vault original is already
 	// gone. The temp name carries a random UUID so two processes writing the same
 	// key against one synced folder (two devices) never collide on the temp file.
+	private async makeParentDirs(filePath: string): Promise<void> {
+		const parent = nodePath.dirname(filePath);
+		if (this.createRoot) {
+			await fs.mkdir(parent, { recursive: true });
+			return;
+		}
+		// One level at a time below the root, so a missing root fails with ENOENT.
+		let dir = this.root;
+		for (const part of nodePath
+			.relative(this.root, parent)
+			.split(nodePath.sep)) {
+			if (part === '') continue;
+			dir = nodePath.join(dir, part);
+			try {
+				await fs.mkdir(dir);
+			} catch (error) {
+				if (!isErrnoCode(error, 'EEXIST')) throw error;
+			}
+		}
+	}
+
 	private async writeAtomic(
 		filePath: string,
 		bytes: Uint8Array,
@@ -456,10 +483,102 @@ function stripSurroundingQuotes(value: string): string {
 	return value;
 }
 
-// The OS temp directory, used as a scratch location to download an S3-only object
-// to open it in a default app (there is no local copy to open directly).
-export function osTempDir(): string {
-	return os.tmpdir();
+// A new private directory in the OS temp dir, used as scratch space to download an
+// S3-only object to open it in a default app (there is no local copy to open
+// directly). mkdtemp gives it a random name and owner-only (0700) permissions, so
+// on a shared /tmp another local user cannot pre-create, read or swap its files.
+// The inode identifies this exact dir, so a dir recreated at the same path later
+// (without 0700) is never mistaken for it.
+export interface PrivateTempDir {
+	path: string;
+	dev: number;
+	ino: number;
+}
+
+export async function createPrivateTempDir(
+	prefix: string,
+): Promise<PrivateTempDir> {
+	// The process id in the name lets removeStalePrivateTempDirs tell a live
+	// session's dir from one left behind by a session that has ended.
+	const path = await fs.mkdtemp(
+		nodePath.join(os.tmpdir(), `${prefix}-${pid}-`),
+	);
+	const stat = await fs.lstat(path);
+	return { path, dev: stat.dev, ino: stat.ino };
+}
+
+// True when the dir is still the one createPrivateTempDir made: same inode, and
+// (off Windows, where the temp dir is per user anyway) still owned by this user
+// with owner-only permissions. Inode numbers can be reused on Linux, so the
+// owner and mode checks are what reject a dir someone else made at the path.
+export async function checkPrivateTempDir(
+	dir: PrivateTempDir,
+): Promise<boolean> {
+	try {
+		const stat = await fs.lstat(dir.path);
+		if (
+			!stat.isDirectory() ||
+			stat.dev !== dir.dev ||
+			stat.ino !== dir.ino
+		) {
+			return false;
+		}
+		if (
+			platform !== 'win32' &&
+			((stat.mode & 0o777) !== 0o700 || stat.uid !== getuid?.())
+		) {
+			return false;
+		}
+		return true;
+	} catch {
+		return false;
+	}
+}
+
+// Delete a directory made by createPrivateTempDir and everything in it.
+export async function removePrivateTempDir(dir: string): Promise<void> {
+	await fs.rm(dir, { recursive: true, force: true });
+}
+
+// Best-effort removal of createPrivateTempDir dirs left by sessions that have
+// ended (for example a delete that failed on a file another app held open). A dir
+// whose process is still running is never touched, so a live session in another
+// vault keeps its dir. Skips symlinks; on a shared /tmp another user's dirs cannot
+// be removed (sticky bit), and that error is ignored like any other.
+export async function removeStalePrivateTempDirs(
+	prefix: string,
+): Promise<void> {
+	let names: string[];
+	try {
+		names = await fs.readdir(os.tmpdir());
+	} catch {
+		return;
+	}
+	for (const name of names) {
+		// The bare prefix is the fixed cache dir of versions before 3.3.3.
+		if (name !== prefix && !isEndedSessionDir(name, prefix)) continue;
+		const dir = nodePath.join(os.tmpdir(), name);
+		try {
+			if ((await fs.lstat(dir)).isDirectory()) {
+				await removePrivateTempDir(dir);
+			}
+		} catch {
+			// Locked, already gone or not ours; skip it.
+		}
+	}
+}
+
+function isEndedSessionDir(name: string, prefix: string): boolean {
+	if (!name.startsWith(`${prefix}-`)) return false;
+	const owner = Number(name.slice(prefix.length + 1).split('-')[0]);
+	if (!Number.isInteger(owner) || owner <= 0 || owner === pid) return false;
+	try {
+		kill(owner, 0);
+		return false; // still running
+	} catch (error) {
+		// EPERM: running, as another user. Only ESRCH means it has ended.
+		return isErrnoCode(error, 'ESRCH');
+	}
 }
 
 function expandEnv(input: string): string {

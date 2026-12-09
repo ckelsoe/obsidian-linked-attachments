@@ -23,6 +23,10 @@ declare module 'node:process' {
 		| 'cygwin'
 		| 'netbsd';
 	export const env: { [key: string]: string | undefined };
+	// Absent on Windows.
+	export const getuid: (() => number) | undefined;
+	export const pid: number;
+	export function kill(pid: number, signal?: number | string): true;
 }
 
 declare module 'os' {
@@ -45,6 +49,10 @@ declare module 'fs' {
 		size: number;
 		mtimeMs: number;
 		blocks: number;
+		dev: number;
+		ino: number;
+		mode: number;
+		uid: number;
 		isFile(): boolean;
 		isDirectory(): boolean;
 	}
@@ -81,6 +89,7 @@ declare module 'fs' {
 		): Promise<void>;
 		function rmdir(path: string): Promise<void>;
 		function rename(from: string, to: string): Promise<void>;
+		function chmod(path: string, mode: number): Promise<void>;
 		function readFile(path: string): Promise<Uint8Array>;
 		function writeFile(
 			path: string,

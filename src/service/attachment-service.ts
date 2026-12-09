@@ -5,7 +5,11 @@ import { S3ConnectionConfig } from '../../s3-url';
 import { S3Backend } from '../storage/s3-backend';
 import {
 	LocalBackend,
-	osTempDir,
+	checkPrivateTempDir,
+	createPrivateTempDir,
+	type PrivateTempDir,
+	removePrivateTempDir,
+	removeStalePrivateTempDirs,
 	resolveLocalRoot,
 } from '../storage/local-backend';
 import { requestUrlTransport } from '../storage/requesturl-transport';
@@ -125,11 +129,20 @@ export interface MirrorResult {
 	failed: number; // source unreadable/drifted, or the mirror write did not verify
 }
 
-// Temp-dir prefix for the download-and-open cache (S3-only pointers opened in a
-// default app). Purged on plugin unload.
+// Name prefix of the private temp dir for the download-and-open cache (S3-only
+// pointers opened in a default app), and the key prefix inside it. Purged on
+// plugin unload.
 const OPEN_CACHE_PREFIX = 'linked-attachments-open';
 
 export class AttachmentService {
+	// The private temp dir for the download-and-open cache, made on first use and
+	// kept for this plugin session so reopening reuses a download. Writes into it
+	// are tracked so unload can wait for them before it deletes the dir.
+	private openTempDir: PrivateTempDir | null = null;
+	private openCacheClosed = false;
+	private readonly openWrites = new Set<Promise<unknown>>();
+	private openTempDirLookup: Promise<PrivateTempDir> | null = null;
+
 	constructor(
 		private readonly app: App,
 		private readonly credentials: CredentialStore,
@@ -967,7 +980,8 @@ export class AttachmentService {
 		record: PointerRecord,
 		only?: BackendType,
 	): Promise<string | null> {
-		const tempBackend = new LocalBackend(osTempDir());
+		const tempDir = await this.getOpenTempDir();
+		const tempBackend = new LocalBackend(tempDir.path, false);
 		const cacheKey = `${OPEN_CACHE_PREFIX}/${record.id}/${record.originalName}`;
 		const cached = await this.reusableCachedOpen(
 			tempBackend,
@@ -985,7 +999,22 @@ export class AttachmentService {
 		if (!fetched.ok) {
 			throw new Error(fetched.error);
 		}
-		await tempBackend.put(cacheKey, fetched.bytes, fetched.bytes.length);
+		// Unload started during the download. Writing now could make put() recreate
+		// the deleted dir with default (not owner-only) permissions.
+		if (this.openCacheClosed) {
+			return null;
+		}
+		const write = tempBackend.put(
+			cacheKey,
+			fetched.bytes,
+			fetched.bytes.length,
+		);
+		this.openWrites.add(write);
+		try {
+			await write;
+		} finally {
+			this.openWrites.delete(write);
+		}
 		return tempBackend.displayKey(cacheKey);
 	}
 
@@ -1021,14 +1050,53 @@ export class AttachmentService {
 	}
 
 	// Purge the download-and-open temp cache (called on plugin unload). Best-effort:
-	// a file an external app still holds may resist deletion, which is fine - the
-	// next unload retries.
+	// a file an external app still holds may resist deletion. Each session has its
+	// own dir, so a later unload also removes dirs left by sessions that have ended
+	// (never a dir whose Obsidian process is still running, as in another vault).
 	async cleanOpenTempCache(): Promise<void> {
-		try {
-			await new LocalBackend(osTempDir()).removeTree(OPEN_CACHE_PREFIX);
-		} catch {
-			// Best-effort cleanup; a locked temp file is left for the next unload.
+		this.openCacheClosed = true;
+		await Promise.allSettled([...this.openWrites]);
+		const dir = this.openTempDir;
+		this.openTempDir = null;
+		if (dir !== null) {
+			try {
+				await removePrivateTempDir(dir.path);
+			} catch {
+				// A locked file; the stale-dir sweep of a later unload retries.
+			}
 		}
+		await removeStalePrivateTempDirs(OPEN_CACHE_PREFIX);
+	}
+
+	// The session's private temp dir, checked on every use: if it is gone or was
+	// replaced (for example swept by another vault's unload), make a new one.
+	private getOpenTempDir(): Promise<PrivateTempDir> {
+		// Opens that start together share one check and at most one new dir, so
+		// unload always knows every dir.
+		this.openTempDirLookup ??= this.findOrCreateOpenTempDir().finally(
+			() => {
+				this.openTempDirLookup = null;
+			},
+		);
+		return this.openTempDirLookup;
+	}
+
+	private async findOrCreateOpenTempDir(): Promise<PrivateTempDir> {
+		const current = this.openTempDir;
+		if (current !== null && (await checkPrivateTempDir(current))) {
+			return current;
+		}
+		return this.createOpenTempDir();
+	}
+
+	private async createOpenTempDir(): Promise<PrivateTempDir> {
+		const created = await createPrivateTempDir(OPEN_CACHE_PREFIX);
+		if (this.openCacheClosed) {
+			await removePrivateTempDir(created.path).catch(() => undefined);
+			throw new Error('Linked Attachments is unloading.');
+		}
+		this.openTempDir = created;
+		return created;
 	}
 
 	// Find a pointer record by its id (the protocol handler only carries the id).

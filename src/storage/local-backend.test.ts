@@ -3,8 +3,12 @@ import { promises as fs } from 'fs';
 import * as os from 'os';
 import * as nodePath from 'path';
 import {
+	checkPrivateTempDir,
+	createPrivateTempDir,
 	isDatalessStat,
 	LocalBackend,
+	removePrivateTempDir,
+	removeStalePrivateTempDirs,
 	resolveLocalRoot,
 } from './local-backend';
 import { BackendError, ObjectNotFoundError } from './backend';
@@ -467,5 +471,108 @@ describe('LocalBackend property tests', () => {
 			),
 			{ numRuns: 40 },
 		);
+	});
+});
+
+describe('private temp dir', () => {
+	it('creates a fresh owner-only dir in the OS temp dir and removes it', async () => {
+		const a = await createPrivateTempDir('la-open-test');
+		const b = await createPrivateTempDir('la-open-test');
+		try {
+			expect(a.path).not.toBe(b.path);
+			expect(nodePath.dirname(a.path)).toBe(os.tmpdir());
+			expect(nodePath.basename(a.path).startsWith('la-open-test-')).toBe(
+				true,
+			);
+			if (process.platform !== 'win32') {
+				expect((await fs.stat(a.path)).mode & 0o777).toBe(0o700);
+			}
+			expect(await checkPrivateTempDir(a)).toBe(true);
+			await new LocalBackend(a.path).put(
+				'x/y.bin',
+				new Uint8Array([1, 2]),
+				2,
+			);
+			await removePrivateTempDir(a.path);
+			await expect(fs.stat(a.path)).rejects.toThrow();
+			expect(await checkPrivateTempDir(a)).toBe(false);
+		} finally {
+			await removePrivateTempDir(a.path);
+			await removePrivateTempDir(b.path);
+		}
+	});
+
+	it('with createRoot false, put fails instead of recreating a deleted root', async () => {
+		const a = await createPrivateTempDir('la-open-test');
+		try {
+			const backend = new LocalBackend(a.path, false);
+			await backend.put('p/id/f.bin', new Uint8Array([1]), 1);
+			await removePrivateTempDir(a.path);
+			await expect(
+				backend.put('p/id/f.bin', new Uint8Array([1]), 1),
+			).rejects.toThrow();
+			await expect(fs.stat(a.path)).rejects.toThrow();
+		} finally {
+			await removePrivateTempDir(a.path);
+		}
+	});
+
+	// Same inode, so only the mode check can reject it.
+	it.skipIf(process.platform === 'win32')(
+		'does not accept the dir once it is no longer owner-only',
+		async () => {
+			const a = await createPrivateTempDir('la-open-test');
+			try {
+				expect(await checkPrivateTempDir(a)).toBe(true);
+				await fs.chmod(a.path, 0o755);
+				expect(await checkPrivateTempDir(a)).toBe(false);
+			} finally {
+				await removePrivateTempDir(a.path);
+			}
+		},
+	);
+
+	// The mode check is what rejects it where the inode is reused (Linux); Windows
+	// has no POSIX modes, and its temp dir is per user.
+	it.skipIf(process.platform === 'win32')(
+		'does not accept a dir recreated at the same path',
+		async () => {
+			const a = await createPrivateTempDir('la-open-test');
+			try {
+				await removePrivateTempDir(a.path);
+				await fs.mkdir(a.path);
+				await fs.chmod(a.path, 0o755);
+				expect(await checkPrivateTempDir(a)).toBe(false);
+			} finally {
+				await removePrivateTempDir(a.path);
+			}
+		},
+	);
+});
+
+describe('removeStalePrivateTempDirs', () => {
+	it('removes dirs of ended sessions and the legacy dir, never a live one', async () => {
+		const prefix = `la-stale-test-${process.pid}`;
+		const tmp = os.tmpdir();
+		// A pid above every platform's pid range: that process cannot exist.
+		const ended = nodePath.join(tmp, `${prefix}-2147483646-abc`);
+		const legacy = nodePath.join(tmp, prefix);
+		const unrelated = nodePath.join(tmp, `${prefix}x-2147483646-abc`);
+		const live = await createPrivateTempDir(prefix);
+		for (const d of [ended, legacy, unrelated]) await fs.mkdir(d);
+		try {
+			expect(nodePath.basename(live.path)).toMatch(
+				new RegExp(`^${prefix}-${process.pid}-`),
+			);
+			await removeStalePrivateTempDirs(prefix);
+			await expect(fs.stat(ended)).rejects.toThrow();
+			await expect(fs.stat(legacy)).rejects.toThrow();
+			await expect(fs.stat(live.path)).resolves.toBeDefined();
+			await expect(fs.stat(unrelated)).resolves.toBeDefined();
+		} finally {
+			for (const d of [ended, legacy, unrelated, live.path]) {
+				await removePrivateTempDir(d);
+			}
+		}
 	});
 });
