@@ -11,7 +11,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Security
 
-- Opening an attachment that exists only in S3 now downloads it into a new private folder in the system temp folder. Only your user account can read that folder. Before, the download went to a fixed folder that other users on a shared computer (for example a multi-user Linux machine) could read or set up in advance. The folder is deleted when the plugin unloads. A folder that could not be deleted, such as one with a file still open in another app, is removed by a later unload after one day.
+- Opening an attachment that exists only in S3 now downloads it into a new private folder in the system temp folder. Only your user account can read that folder. Before, the download went to a fixed folder that other users on a shared computer (for example a multi-user Linux machine) could read or set up in advance. The folder is deleted when the plugin unloads. A folder that could not be deleted, such as one with a file still open in another app, is removed by a later unload once the Obsidian session that made it has closed.
 
 ## [3.3.2] - 2026-11-13
 

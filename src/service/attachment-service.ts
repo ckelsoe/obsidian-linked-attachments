@@ -133,7 +133,6 @@ export interface MirrorResult {
 // pointers opened in a default app), and the key prefix inside it. Purged on
 // plugin unload.
 const OPEN_CACHE_PREFIX = 'linked-attachments-open';
-const STALE_OPEN_DIR_MS = 24 * 60 * 60 * 1000;
 
 export class AttachmentService {
 	// The private temp dir for the download-and-open cache, made on first use and
@@ -1052,8 +1051,8 @@ export class AttachmentService {
 
 	// Purge the download-and-open temp cache (called on plugin unload). Best-effort:
 	// a file an external app still holds may resist deletion. Each session has its
-	// own dir, so a later unload also removes dirs left by earlier sessions once
-	// they are a day old (a live session in another vault touches its dir on use).
+	// own dir, so a later unload also removes dirs left by sessions that have ended
+	// (never a dir whose Obsidian process is still running, as in another vault).
 	async cleanOpenTempCache(): Promise<void> {
 		this.openCacheClosed = true;
 		await Promise.allSettled([...this.openWrites]);
@@ -1066,7 +1065,7 @@ export class AttachmentService {
 				// A locked file; the stale-dir sweep of a later unload retries.
 			}
 		}
-		await removeStalePrivateTempDirs(OPEN_CACHE_PREFIX, STALE_OPEN_DIR_MS);
+		await removeStalePrivateTempDirs(OPEN_CACHE_PREFIX);
 	}
 
 	// The session's private temp dir, checked on every use: if it is gone or was

@@ -551,23 +551,28 @@ describe('private temp dir', () => {
 });
 
 describe('removeStalePrivateTempDirs', () => {
-	it('removes only old dirs with the prefix, and checking keeps a dir fresh', async () => {
+	it('removes dirs of ended sessions and the legacy dir, never a live one', async () => {
 		const prefix = `la-stale-test-${process.pid}`;
-		const old = await createPrivateTempDir(prefix);
-		const used = await createPrivateTempDir(prefix);
-		const other = await createPrivateTempDir(`${prefix}x`);
+		const tmp = os.tmpdir();
+		// A pid above every platform's pid range: that process cannot exist.
+		const ended = nodePath.join(tmp, `${prefix}-2147483646-abc`);
+		const legacy = nodePath.join(tmp, prefix);
+		const unrelated = nodePath.join(tmp, `${prefix}x-2147483646-abc`);
+		const live = await createPrivateTempDir(prefix);
+		for (const d of [ended, legacy, unrelated]) await fs.mkdir(d);
 		try {
-			const past = new Date(Date.now() - 2 * 60 * 60 * 1000);
-			for (const d of [old, used, other])
-				await fs.utimes(d.path, past, past);
-			expect(await checkPrivateTempDir(used)).toBe(true);
-			await removeStalePrivateTempDirs(prefix, 60 * 60 * 1000);
-			await expect(fs.stat(old.path)).rejects.toThrow();
-			await expect(fs.stat(used.path)).resolves.toBeDefined();
-			await expect(fs.stat(other.path)).resolves.toBeDefined();
+			expect(nodePath.basename(live.path)).toMatch(
+				new RegExp(`^${prefix}-${process.pid}-`),
+			);
+			await removeStalePrivateTempDirs(prefix);
+			await expect(fs.stat(ended)).rejects.toThrow();
+			await expect(fs.stat(legacy)).rejects.toThrow();
+			await expect(fs.stat(live.path)).resolves.toBeDefined();
+			await expect(fs.stat(unrelated)).resolves.toBeDefined();
 		} finally {
-			for (const d of [old, used, other])
-				await removePrivateTempDir(d.path);
+			for (const d of [ended, legacy, unrelated, live.path]) {
+				await removePrivateTempDir(d);
+			}
 		}
 	});
 });

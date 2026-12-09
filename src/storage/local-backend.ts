@@ -1,7 +1,7 @@
 import { promises as fs, type Dirent, type Stats } from 'fs';
 import * as nodePath from 'path';
 import * as os from 'os';
-import { platform, env, getuid } from 'node:process';
+import { platform, env, getuid, pid, kill } from 'node:process';
 import {
 	BackendError,
 	Capabilities,
@@ -498,7 +498,11 @@ export interface PrivateTempDir {
 export async function createPrivateTempDir(
 	prefix: string,
 ): Promise<PrivateTempDir> {
-	const path = await fs.mkdtemp(nodePath.join(os.tmpdir(), `${prefix}-`));
+	// The process id in the name lets removeStalePrivateTempDirs tell a live
+	// session's dir from one left behind by a session that has ended.
+	const path = await fs.mkdtemp(
+		nodePath.join(os.tmpdir(), `${prefix}-${pid}-`),
+	);
 	const stat = await fs.lstat(path);
 	return { path, dev: stat.dev, ino: stat.ino };
 }
@@ -507,7 +511,6 @@ export async function createPrivateTempDir(
 // (off Windows, where the temp dir is per user anyway) still owned by this user
 // with owner-only permissions. Inode numbers can be reused on Linux, so the
 // owner and mode checks are what reject a dir someone else made at the path.
-// Also refreshes its timestamps, so removeStalePrivateTempDirs sees it in use.
 export async function checkPrivateTempDir(
 	dir: PrivateTempDir,
 ): Promise<boolean> {
@@ -526,8 +529,6 @@ export async function checkPrivateTempDir(
 		) {
 			return false;
 		}
-		const now = new Date();
-		await fs.utimes(dir.path, now, now);
 		return true;
 	} catch {
 		return false;
@@ -539,12 +540,13 @@ export async function removePrivateTempDir(dir: string): Promise<void> {
 	await fs.rm(dir, { recursive: true, force: true });
 }
 
-// Best-effort removal of createPrivateTempDir dirs with this prefix that have not
-// changed for maxAgeMs. Skips symlinks; on a shared /tmp another user's dirs
-// cannot be removed (sticky bit), and that error is ignored like any other.
+// Best-effort removal of createPrivateTempDir dirs left by sessions that have
+// ended (for example a delete that failed on a file another app held open). A dir
+// whose process is still running is never touched, so a live session in another
+// vault keeps its dir. Skips symlinks; on a shared /tmp another user's dirs cannot
+// be removed (sticky bit), and that error is ignored like any other.
 export async function removeStalePrivateTempDirs(
 	prefix: string,
-	maxAgeMs: number,
 ): Promise<void> {
 	let names: string[];
 	try {
@@ -552,19 +554,30 @@ export async function removeStalePrivateTempDirs(
 	} catch {
 		return;
 	}
-	const cutoff = Date.now() - maxAgeMs;
 	for (const name of names) {
 		// The bare prefix is the fixed cache dir of versions before 3.3.3.
-		if (name !== prefix && !name.startsWith(`${prefix}-`)) continue;
+		if (name !== prefix && !isEndedSessionDir(name, prefix)) continue;
 		const dir = nodePath.join(os.tmpdir(), name);
 		try {
-			const stat = await fs.lstat(dir);
-			if (stat.isDirectory() && stat.mtimeMs < cutoff) {
+			if ((await fs.lstat(dir)).isDirectory()) {
 				await removePrivateTempDir(dir);
 			}
 		} catch {
 			// Locked, already gone or not ours; skip it.
 		}
+	}
+}
+
+function isEndedSessionDir(name: string, prefix: string): boolean {
+	if (!name.startsWith(`${prefix}-`)) return false;
+	const owner = Number(name.slice(prefix.length + 1).split('-')[0]);
+	if (!Number.isInteger(owner) || owner <= 0 || owner === pid) return false;
+	try {
+		kill(owner, 0);
+		return false; // still running
+	} catch (error) {
+		// EPERM: running, as another user. Only ESRCH means it has ended.
+		return isErrnoCode(error, 'ESRCH');
 	}
 }
 
