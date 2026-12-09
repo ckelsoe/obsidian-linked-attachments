@@ -517,6 +517,21 @@ describe('private temp dir', () => {
 		}
 	});
 
+	// Same inode, so only the mode check can reject it.
+	it.skipIf(process.platform === 'win32')(
+		'does not accept the dir once it is no longer owner-only',
+		async () => {
+			const a = await createPrivateTempDir('la-open-test');
+			try {
+				expect(await checkPrivateTempDir(a)).toBe(true);
+				await fs.chmod(a.path, 0o755);
+				expect(await checkPrivateTempDir(a)).toBe(false);
+			} finally {
+				await removePrivateTempDir(a.path);
+			}
+		},
+	);
+
 	// The mode check is what rejects it where the inode is reused (Linux); Windows
 	// has no POSIX modes, and its temp dir is per user.
 	it.skipIf(process.platform === 'win32')(
