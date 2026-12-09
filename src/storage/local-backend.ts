@@ -1,7 +1,7 @@
 import { promises as fs, type Dirent, type Stats } from 'fs';
 import * as nodePath from 'path';
 import * as os from 'os';
-import { platform, env } from 'node:process';
+import { platform, env, getuid } from 'node:process';
 import {
 	BackendError,
 	Capabilities,
@@ -503,8 +503,11 @@ export async function createPrivateTempDir(
 	return { path, dev: stat.dev, ino: stat.ino };
 }
 
-// True when the dir is still the one createPrivateTempDir made. Also refreshes
-// its timestamps, so removeStalePrivateTempDirs sees it as in use.
+// True when the dir is still the one createPrivateTempDir made: same inode, and
+// (off Windows, where the temp dir is per user anyway) still owned by this user
+// with owner-only permissions. Inode numbers can be reused on Linux, so the
+// owner and mode checks are what reject a dir someone else made at the path.
+// Also refreshes its timestamps, so removeStalePrivateTempDirs sees it in use.
 export async function checkPrivateTempDir(
 	dir: PrivateTempDir,
 ): Promise<boolean> {
@@ -514,6 +517,12 @@ export async function checkPrivateTempDir(
 			!stat.isDirectory() ||
 			stat.dev !== dir.dev ||
 			stat.ino !== dir.ino
+		) {
+			return false;
+		}
+		if (
+			platform !== 'win32' &&
+			((stat.mode & 0o777) !== 0o700 || stat.uid !== getuid?.())
 		) {
 			return false;
 		}

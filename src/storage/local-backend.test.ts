@@ -517,16 +517,22 @@ describe('private temp dir', () => {
 		}
 	});
 
-	it('does not accept a dir recreated at the same path', async () => {
-		const a = await createPrivateTempDir('la-open-test');
-		try {
-			await removePrivateTempDir(a.path);
-			await fs.mkdir(a.path);
-			expect(await checkPrivateTempDir(a)).toBe(false);
-		} finally {
-			await removePrivateTempDir(a.path);
-		}
-	});
+	// The mode check is what rejects it where the inode is reused (Linux); Windows
+	// has no POSIX modes, and its temp dir is per user.
+	it.skipIf(process.platform === 'win32')(
+		'does not accept a dir recreated at the same path',
+		async () => {
+			const a = await createPrivateTempDir('la-open-test');
+			try {
+				await removePrivateTempDir(a.path);
+				await fs.mkdir(a.path);
+				await fs.chmod(a.path, 0o755);
+				expect(await checkPrivateTempDir(a)).toBe(false);
+			} finally {
+				await removePrivateTempDir(a.path);
+			}
+		},
+	);
 });
 
 describe('removeStalePrivateTempDirs', () => {
